@@ -1,43 +1,26 @@
-
-
-/**
- * Sci-Fi Pack
- */
-(function () {
-    const Pack = {
-        name: "Sci-Fi",
-        description: "Defend the galaxy from the alien armada!",
-
-        Enemies: {},
-        Boss: null,
-
-        Stages: [
-            {
-                duration: 1000,
-                Terrain: {
-                    Background: { type: 'noise2d', scale: 0.03, threshold: 0.7, color: '#113' }, // Nebula
-                    Ground: { type: 'noise2d', scale: 0.06, threshold: 0.9, color: '#445' }, // Debris
-                    Walls: [
-                        { side: 'left', amp: 20, freq: 0.02, offset: 50, color: '#334' }, // Corridor
-                        { side: 'right', amp: 20, freq: 0.02, offset: 50, color: '#334' }
-                    ]
-                },
-                update: (t, ctx) => {
-                    if (t % 40 === 0) ctx.spawnEnemy('fighter', Math.random() * 500 + 50, -20);
-                    if (t % 400 === 0) ctx.spawnEnemy('turret', Math.random() * 500 + 50, -20);
-                }
-            },
-            {
-                duration: 99999,
-                Terrain: {
-                    Background: { type: 'noise2d', scale: 0.01, threshold: 0.2, color: '#001' }, // Deep space
-                    Ground: { type: 'noise2d', scale: 0.05, threshold: 0.95, color: '#556' },
-                    Walls: []
-                },
-                onStart: (ctx) => ctx.spawnBoss('mothership', 300, -100),
-                update: (t, ctx) => { }
+GameData.registerPack('Sci-Fi', {
+    title: '星間回廊', level: '中級', slug: 'scifi', accent: '#91ccff',
+    hint: '光る両端の壁に注意。母艦が赤い帯で予告した列から、横に逃げよう。',
+    Stages: [
+        {
+            title: '高速輸送路', duration: 540,
+            Terrain: { Walls: ['left', 'right'].map(side => ({ side, amp: 42, freq: .09, offset: 26 })) },
+            update(t, ctx) {
+                if (t % 60 !== 1) return;
+                const x = 300 + Math.sin((t - 1) / 80) * 115;
+                for (const dx of [0, -90, 90]) ctx.spawnEnemy('fighter', x + dx, (t === 1 ? 94 : -16) - Math.abs(dx) / 2);
             }
-        ]
-    };
-    GameData.registerPack("Sci-Fi", Pack);
-})();
+        },
+        {
+            title: '軌道防衛線', duration: 600,
+            update(t, ctx) {
+                if (t % 210 === 1) for (const x of [162, 438]) ctx.spawnEnemy('turret', x, -18);
+                if (t % 70 === 36) for (const x of [78, 250, 350, 522]) ctx.spawnEnemy('fighter', x, -18);
+            }
+        },
+        {
+            title: '軌道母艦 ノクス', boss: true, duration: Infinity,
+            onStart: ctx => ctx.spawnBoss('mothership', 300, -70)
+        }
+    ]
+});

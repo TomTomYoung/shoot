@@ -39,15 +39,22 @@ class Entity {
 let ENTITIES = [];
 let PARTICLES = [];
 let SCROLL_Y = 0;
-let CANVAS, CTX;
-let INPUT = { x: 0, y: 0, shot: false, slow: false, bomb: false, enter: false };
+let STATUS = '';
+let announceTicks = 0;
+let respawnTicks = 0;
+let pulseTicks = 0;
+let elapsedTicks = 0;
+let effects = () => {};
+let INPUT = { x: 0, y: 0, shot: false, slow: false, bomb: false, target: null };
 let STAGE = { waveId: 0, timer: 0, scripts: [] };
 let PLAYER = null;
 
 const STATE = {
     TITLE: 0,
     PLAY: 1,
-    GAMEOVER: 2
+    GAMEOVER: 2,
+    PAUSED: 3,
+    CLEAR: 4
 };
 let CURRENT_STATE = STATE.TITLE;
 
@@ -56,6 +63,7 @@ const GAME_STATS = {
     lives: 3,
     bombs: 2,
     power: 0,
+    chain: 0, bestChain: 0, chainTime: 0, kills: 0,
     hiscore: 0
 };
 
@@ -77,40 +85,26 @@ const GAME_CONTEXT = {
         if (!def) return;
         const e = new Entity(GameData.Types.ENEMY, x, y);
         Object.assign(e, def);
-        if (def.collision) e.collision = cloneCollision(def.collision);
+        e.kind = archetype;
+        e.maxHp = e.hp;
         ensureCollision(e);
         ENTITIES.push(e);
+        return e;
     },
     spawnBoss: (archetype, x, y) => {
-        // Handle legacy call (x, y)
-        if (typeof archetype === 'number') {
-            y = x; x = archetype;
-            if (GameData.CurrentPack && GameData.CurrentPack.Boss) {
-                const def = GameData.CurrentPack.Boss;
-                const e = new Entity(GameData.Types.BOSS, x, y);
-                Object.assign(e, def);
-                if (def.collision) e.collision = cloneCollision(def.collision);
-                ensureCollision(e);
-                if (def.grid) e.grid = JSON.parse(JSON.stringify(def.grid));
-                ENTITIES.push(e);
-                if (def.init) def.init(e, GAME_CONTEXT);
-            }
-            return;
-        }
-
-        // ID based lookup
-        let def = GameData.CurrentPack && GameData.CurrentPack.Bosses ? GameData.CurrentPack.Bosses[archetype] : null;
-        if (!def) def = GameData.Library.Bosses[archetype];
-
-        if (!def) return;
-
-        const e = new Entity(GameData.Types.BOSS, x, y);
-        Object.assign(e, def);
-        if (def.collision) e.collision = cloneCollision(def.collision);
+        const pack = GameData.CurrentPack;
+        const legacy = typeof archetype === 'number';
+        const def = legacy ? pack?.Boss : pack?.Bosses?.[archetype] || GameData.Library.Bosses[archetype];
+        if (!def) throw new Error('Missing boss: ' + archetype);
+        if (legacy) { y = x; x = archetype; }
+        const e = Object.assign(new Entity(GameData.Types.BOSS, x, y), def);
+        e.kind = legacy ? 'custom' : archetype;
+        e.maxHp = e.hp;
         ensureCollision(e);
         if (def.grid) e.grid = JSON.parse(JSON.stringify(def.grid));
         ENTITIES.push(e);
-        if (def.init) def.init(e, GAME_CONTEXT);
+        def.init?.(e, GAME_CONTEXT);
+        return e;
     },
     spawnParticle: (x, y, c, n) => spawnParticle(x, y, c, n),
     addChild: (parent, child) => parent.addChild(child),
@@ -119,8 +113,6 @@ const GAME_CONTEXT = {
         if (!def) return;
         const b = new Entity(def.type || GameData.Types.E_BULLET, x, y);
         Object.assign(b, def);
-        if (def.collision) b.collision = cloneCollision(def.collision);
-        ensureCollision(b);
         if (props) Object.assign(b, props);
         ensureCollision(b);
         ENTITIES.push(b);
@@ -131,38 +123,42 @@ const GAME_CONTEXT = {
 
 // --- Core Functions ---
 
-function initGame(canvasId) {
-    CANVAS = document.getElementById(canvasId);
-    CTX = CANVAS.getContext('2d');
-    setupInput();
-    gameLoop();
+// Simulation time is independent of rendering and of the wall clock.
+const STEP_MS = 1000 / 60;
+let accumulated = 0;
+function advanceClock(ms) {
+    if (CURRENT_STATE !== STATE.PLAY) { accumulated = 0; return; }
+    accumulated += Math.max(0, Math.min(100, ms));
+    while (accumulated + 1e-8 >= STEP_MS && CURRENT_STATE === STATE.PLAY) {
+        accumulated -= STEP_MS;
+        updateGame();
+    }
 }
 
-function startGame(packName) {
-    if (GameData.loadPack(packName)) {
-        STAGE.scripts = GameData.CurrentPack.Stages;
-        STAGE.waveId = 0;
-        STAGE.timer = 0;
+function resetInput() {
+    Object.assign(INPUT, { x: 0, y: 0, shot: false, slow: false, bomb: false, target: null });
+}
 
-        ENTITIES = [];
-        PARTICLES = [];
-        SCROLL_Y = 0;
+function startGame(packName, best = 0) {
+    if (!GameData.loadPack(packName)) return false;
+    STAGE = { scripts: GameData.CurrentPack.Stages, waveId: 0, timer: 0 };
+    ENTITIES = [];
+    PARTICLES = [];
+    SCROLL_Y = respawnTicks = pulseTicks = elapsedTicks = accumulated = 0;
+    resetInput();
+    Object.assign(GAME_STATS, { score: 0, lives: 3, bombs: 2, power: 0, hiscore: best,
+        chain: 0, bestChain: 0, chainTime: 0, kills: 0 });
+    CURRENT_STATE = STATE.PLAY;
+    spawnPlayer();
+    enterWave();
+    return true;
+}
 
-        GAME_STATS.score = 0;
-        GAME_STATS.lives = 3;
-        GAME_STATS.bombs = 2;
-        GAME_STATS.power = 0;
-
-        spawnPlayer();
-
-        // Ensure the first wave's setup runs immediately (needed for script-only stages)
-        const firstScript = resolveScript(STAGE.waveId);
-        if (firstScript && firstScript.onStart) {
-            firstScript.onStart(GAME_CONTEXT);
-        }
-
-        CURRENT_STATE = STATE.PLAY;
-    }
+function pauseGame(paused) {
+    if (CURRENT_STATE !== (paused ? STATE.PLAY : STATE.PAUSED)) return;
+    resetInput();
+    accumulated = 0;
+    CURRENT_STATE = paused ? STATE.PAUSED : STATE.PLAY;
 }
 
 function spawnPlayer() {
@@ -182,32 +178,35 @@ function spawnPlayer() {
             delete PLAYER.collision.behavior;
         }
     }
+    PLAYER.grace = elapsedTicks ? 135 : 60;
     ENTITIES.push(PLAYER);
 }
 
+function enterWave() {
+    STAGE.timer = 0;
+    const script = resolveScript(STAGE.waveId);
+    if (!script) throw new Error('Missing stage script');
+    if (script.boss || GameData.CurrentPack.lab) {
+        ENTITIES = ENTITIES.filter(e => e.type === GameData.Types.PLAYER || e.type === GameData.Types.ITEM);
+    }
+    script.onStart?.(GAME_CONTEXT);
+    showStatus(script.title || ('WAVE ' + (STAGE.waveId + 1)));
+}
+
 function updateStage() {
-    STAGE.timer++;
-    let currentScript = resolveScript(STAGE.waveId);
-
-    if (!currentScript) return; // Should not happen
-
-    if (STAGE.timer > currentScript.duration && STAGE.waveId < STAGE.scripts.length - 1) {
-        STAGE.waveId++;
-        STAGE.timer = 0;
-
-        let nextScript = resolveScript(STAGE.waveId);
-
-        if (nextScript && nextScript.onStart) {
-            nextScript.onStart(GAME_CONTEXT);
+    let script = resolveScript(STAGE.waveId);
+    if (STAGE.timer >= script.duration) {
+        if (STAGE.waveId + 1 >= STAGE.scripts.length) {
+            finish(true);
+            return;
         }
-        showStatus(`WAVE ${STAGE.waveId + 1}`);
+        STAGE.waveId++;
+        enterWave();
+        script = resolveScript(STAGE.waveId);
     }
-
-    if (currentScript.update) {
-        currentScript.update(STAGE.timer, GAME_CONTEXT);
-    }
-
-    SCROLL_Y += 1;
+    STAGE.timer++;
+    script.update?.(STAGE.timer, GAME_CONTEXT);
+    SCROLL_Y++;
 }
 
 function resolveScript(waveId) {
@@ -219,24 +218,19 @@ function resolveScript(waveId) {
 }
 
 function showStatus(text) {
-    const div = document.getElementById('status');
-    if (div) {
-        div.innerText = text;
-        div.style.color = '#fff';
-        setTimeout(() => div.innerText = '', 2000);
-    }
+    STATUS = text;
+    announceTicks = 100;
 }
 
+const emptyTerrain = { Walls: [] };
 function getTerrainConfig() {
-    let t = STAGE.scripts[STAGE.waveId].Terrain;
-    if (typeof t === 'string') {
-        t = GameData.Library.Terrains[t];
-    }
-    return t || {
-        Background: { type: 'noise2d', scale: 0.02, threshold: 0.6, color: '#222' },
-        Ground: { type: 'noise2d', scale: 0.05, threshold: 0.8, color: '#555' },
-        Walls: []
-    };
+    const terrain = resolveScript(STAGE.waveId)?.Terrain;
+    return (typeof terrain === 'string' ? GameData.Library.Terrains[terrain] : terrain) || emptyTerrain;
+}
+
+function wallWidth(wall, y) {
+    const ny = (Math.floor(y / 10) * 10 - SCROLL_Y) * wall.freq;
+    return Noise.get(0, ny) * wall.amp + wall.offset;
 }
 
 function checkCollision(wx, wy) {
@@ -252,14 +246,7 @@ function checkCollision(wx, wy) {
     // 2. Walls (1D Noise)
     if (config.Walls) {
         for (let w of config.Walls) {
-            // Noise.get(x, y) -> use y for 1D noise along vertical axis
-            const n = Noise.get(0, ny * w.freq);
-            // Map -1..1 to 0..1? Noise.get returns 0..1 usually in this implementation? 
-            // Let's check utils.js later. Assuming 0..1 for now based on previous usage.
-            // Actually previous usage was simple threshold.
-
-            const offset = (n * w.amp) + w.offset;
-
+            const offset = wallWidth(w, wy);
             if (w.side === 'left') {
                 if (wx < offset) return true;
             } else if (w.side === 'right') {
@@ -419,83 +406,66 @@ function handleDirectionalShield(shield, other, behavior) {
     const response = behavior.response || 'reflect';
     if (response === 'reflect') {
         reflectEntity(other, shield, behavior.reflect || behavior);
-        other._blockedByShield = true;
     } else if (response === 'absorb') {
         other.active = false;
         spawnParticle(other.world.x, other.world.y, other.color || '#88f');
-        other._blockedByShield = true;
     }
 
     return false;
 }
 
+// A shot owns its hit response. The target does not execute its own
+// DESTROY behavior just because its mask includes the incoming shot.
 function resolveCollision(a, b) {
-    // Apply effects based on 'a' hitting 'b'
-
+    if (!a.active || !b.active) return;
     const behavior = a.collision.behavior;
     if (!behavior) return;
-
-    let applyOnHit = true;
-
-    // 1. Self Behavior
-    if (behavior.type === GameData.Behaviors.DESTROY) {
+    const shield = b.collision.behavior;
+    if (shield?.type === GameData.Behaviors.DIRECTIONAL_SHIELD &&
+        !handleDirectionalShield(b, a, shield)) return;
+    if (behavior.type === GameData.Behaviors.PIERCE) {
+        a.hits ??= new WeakSet();
+        if (a.hits.has(b)) return;
+        a.hits.add(b);
+        if (behavior.pierce > 0) behavior.pierce--;
+        else a.active = false;
+    } else if (behavior.type === GameData.Behaviors.DESTROY) {
         a.active = false;
-        spawnParticle(a.world.x, a.world.y, a.color || '#fff');
-    } else if (behavior.type === GameData.Behaviors.PIERCE) {
-        if (behavior.pierce > 0) {
-            behavior.pierce--;
-        } else {
-            a.active = false;
-        }
     } else if (behavior.type === GameData.Behaviors.REFLECT) {
         reflectEntity(a, b, behavior);
     } else if (behavior.type === GameData.Behaviors.SPLIT) {
         splitEntity(a, behavior);
-    } else if (behavior.type === GameData.Behaviors.DIRECTIONAL_SHIELD) {
-        applyOnHit = handleDirectionalShield(a, b, behavior);
     }
-
-    // 2. Target Effect (onHit)
-    if (applyOnHit && behavior.onHit) {
-        const effects = Array.isArray(behavior.onHit) ? behavior.onHit : [behavior.onHit];
-        effects.forEach(eff => {
-            if (eff.type === 'damage') {
-                if (b.hp !== undefined) {
-                    b.hp -= eff.value || 1;
-                    spawnParticle(b.world.x, b.world.y, '#fff');
-                    if (b.hp <= 0) {
-                        b.active = false;
-                        spawnExplosion(b.world.x, b.world.y);
-                        if (b.score) addScore(b.score);
-                        trySpawnItem(b.world.x, b.world.y);
-                        if (b.type === GameData.Types.BOSS) showStatus("BOSS DESTROYED");
-                    }
-                }
-            } else if (eff.type === 'status') {
-                // Implement status effects later
-            } else if (eff.type === 'modify') {
-                if (b[eff.prop] !== undefined) {
-                    b[eff.prop] *= eff.mul;
-                }
-            }
-        });
-    } else if (applyOnHit) {
-        // Default damage if not specified but collision happened?
-        // For backward compatibility or simple logic:
-        if (a.type === GameData.Types.P_BULLET && (b.type === GameData.Types.ENEMY || b.type === GameData.Types.BOSS)) {
-            if (b.hp !== undefined) {
-                b.hp -= a.power || 1;
-                spawnParticle(b.world.x, b.world.y, '#fff');
-                if (b.hp <= 0) {
-                    b.active = false;
-                    spawnExplosion(b.world.x, b.world.y);
-                    if (b.score) addScore(b.score);
-                    trySpawnItem(b.world.x, b.world.y);
-                }
-            }
-        }
+    const hit = behavior.onHit || { type: 'damage', value: a.power || 1 };
+    for (const effect of [hit].flat()) {
+        if (effect.type === 'damage') damageTarget(b, effect.value ?? 1);
+        if (effect.type === 'modify' && typeof b[effect.prop] === 'number') b[effect.prop] *= effect.mul;
     }
 }
+
+function damageTarget(target, amount) {
+    if (!target.active) return;
+    target.hp -= amount;
+    target.flash = 4;
+    spawnParticle(target.world.x, target.world.y, '#ffebb1', 2);
+    if (target.hp > 0) return;
+    target.active = false;
+    spawnExplosion(target.world.x, target.world.y);
+    effects('break');
+    if (target.type === GameData.Types.BOSS) {
+        addScore(target.score);
+        finish(true);
+    } else {
+        GAME_STATS.kills++;
+        GAME_STATS.chain++;
+        GAME_STATS.bestChain = Math.max(GAME_STATS.chain, GAME_STATS.bestChain);
+        GAME_STATS.chainTime = 150;
+        addScore(target.score * multiplier());
+        if (!GameData.CurrentPack.lab) trySpawnItem(target.world.x, target.world.y);
+    }
+}
+
+function multiplier() { return Math.min(5, 1 + Math.floor(GAME_STATS.chain / 4)); }
 
 function resolveTerrainCollision(entity) {
     if (!entity.collision || !entity.collision.behavior) return;
@@ -517,249 +487,202 @@ function resolveTerrainCollision(entity) {
     }
 }
 
-function gameLoop() {
-    // Clear Screen
-    CTX.fillStyle = '#000';
-    CTX.fillRect(0, 0, 600, 800);
-
-    if (CURRENT_STATE === STATE.TITLE) {
-        renderTitle();
-    } else if (CURRENT_STATE === STATE.PLAY) {
-        updateGame();
-        renderBackground(); // New: Render non-colliding bg
-        renderTerrain();    // New: Render colliding terrain
-        renderGame();       // Entities
-        renderUI();
-    } else if (CURRENT_STATE === STATE.GAMEOVER) {
-        renderBackground();
-        renderTerrain();
-        renderGame();
-        renderGameOver();
+function updatePlayer() {
+    const p = PLAYER;
+    const speed = INPUT.slow ? 2 : 5;
+    const length = Math.max(1, Math.hypot(INPUT.x, INPUT.y));
+    if (INPUT.target) {
+        const dx = INPUT.target.x - p.local.x, dy = INPUT.target.y - p.local.y;
+        const scale = Math.min(1, speed / (Math.hypot(dx, dy) || 1));
+        p.local.x += dx * scale;
+        p.local.y += dy * scale;
+    } else {
+        p.local.x += INPUT.x * speed / length;
+        p.local.y += INPUT.y * speed / length;
     }
+    p.local.x = Math.max(12, Math.min(588, p.local.x));
+    p.local.y = Math.max(16, Math.min(782, p.local.y));
+    if (p.grace > 0) p.grace--;
+    if (INPUT.shot && p.age % 4 === 0) {
+        const level = GAME_STATS.power;
+        const emit = (offset, vx, damage) => {
+            const shot = GAME_CONTEXT.spawnBullet(p.shot || 'player_normal', p.local.x + offset, p.local.y - 14, { vx });
+            if (shot?.collision.behavior?.onHit?.type === 'damage') shot.collision.behavior.onHit.value = damage;
+        };
+        emit(0, 0, 2 + (level > 0 ? 1 : 0));
+        if (level >= 2) {
+            const spread = INPUT.slow ? 0 : 1.45;
+            emit(-12, -spread, level - 1);
+            emit(12, spread, level - 1);
+        }
+        if (p.age % 12 === 0) effects('shot');
+    }
+    if (INPUT.bomb && GAME_STATS.bombs > 0) useBomb();
+}
 
-    requestAnimationFrame(gameLoop);
+function advanceEntity(e) {
+    if (!e.active) return;
+    e.age++;
+    if (e.flash) e.flash--;
+    if (e.vx) e.local.x += e.vx;
+    if (e.vy) e.local.y += e.vy;
+    e.ai?.(e, GAME_CONTEXT);
+    if (e.homing) {
+        const p = GAME_CONTEXT.getPlayerPosition();
+        const a = Math.atan2(p.y - e.world.y, p.x - e.world.x);
+        e.vx = e.vx * 0.95 + Math.cos(a) * 0.5;
+        e.vy = e.vy * 0.95 + Math.sin(a) * 0.5;
+        if (e.age >= 30) e.homing = false;
+    }
+}
+
+function updateMatrix(e, parent = null) {
+    const {x, y, angle} = e.local;
+    const local = angle ? Mat3.multiply(Mat3.translation(x, y), Mat3.rotation(angle)) : Mat3.translation(x, y);
+    const m = e.world.matrix = parent ? Mat3.multiply(parent, local) : local;
+    e.world.x = m[2];
+    e.world.y = m[5];
+    for (const child of e.children) updateMatrix(child, m);
+}
+
+function collide() {
+    const T = GameData.Types;
+    const targets = [], shots = [], hazards = [];
+    // Freeze participants before resolving contacts. Children of split shots join next tick.
+    for (const e of ENTITIES) {
+        if (!e.active || !e.collision) continue;
+        const layer = e.collision.layer;
+        if (e.collision.mask.includes(T.LAYER_TERRAIN) && checkCollision(e.world.x, e.world.y)) {
+            if (e === PLAYER) playerHit();
+            else resolveTerrainCollision(e);
+        }
+        if (!e.active) continue;
+        if (layer === T.LAYER_P_BULLET) shots.push(e);
+        if (layer === T.LAYER_ENEMY || layer === T.LAYER_BOSS) targets.push(e);
+        if (PLAYER.collision.mask.includes(layer)) hazards.push(e);
+    }
+    for (const shot of shots) {
+        for (const target of targets) {
+            if (!shot.active || CURRENT_STATE !== STATE.PLAY) break;
+            if (!target.active || target.world.y < 0 || !shot.collision.mask.includes(target.collision.layer)) continue;
+            if (target.grid) {
+                if (resolveBossHit(target, shot) && isDestroyBehavior(shot.collision)) shot.active = false;
+            } else if (checkOverlap(shot, target)) resolveCollision(shot, target);
+        }
+    }
+    for (const e of hazards) {
+        if (!PLAYER.active || CURRENT_STATE !== STATE.PLAY) break;
+        if (!e.active || !checkOverlap(PLAYER, e)) continue;
+        if (e.type === T.ITEM) collectItem(e);
+        else if (e.collision.mask.includes(T.LAYER_PLAYER) && playerHit() && e.type === T.E_BULLET) e.active = false;
+    }
+}
+
+function keepEntity(e) {
+    if (!e.active) return false;
+    const {x,y} = e.world;
+    const T = GameData.Types;
+    if (e.type === T.E_BULLET || e.type === T.P_BULLET) {
+        return x >= -50 && x <= 650 && y >= -50 && y <= 850 && e.age < 1000;
+    }
+    if (e.type === T.ITEM || e.type === T.ENEMY) {
+        return y <= 850 && x >= -140 && x <= 740 && e.age < 2100;
+    }
+    return true;
 }
 
 function updateGame() {
-    // A. Stage
+    if (CURRENT_STATE !== STATE.PLAY) return;
+    if (announceTicks > 0 && --announceTicks === 0) STATUS = '';
+    if (pulseTicks > 0) pulseTicks--;
+    if (GAME_STATS.chainTime && --GAME_STATS.chainTime === 0) GAME_STATS.chain = 0;
+    if (respawnTicks && --respawnTicks === 0) spawnPlayer();
     updateStage();
-
-    // B. Logic
-    if (PLAYER && PLAYER.active) {
-        const speed = INPUT.slow ? 2 : 5;
-        PLAYER.local.x += INPUT.x * speed;
-        PLAYER.local.y += INPUT.y * speed;
-        PLAYER.local.x = Math.max(0, Math.min(600, PLAYER.local.x));
-        PLAYER.local.y = Math.max(0, Math.min(800, PLAYER.local.y));
-
-        if (INPUT.shot && PLAYER.age % 4 === 0) {
-            const shotId = PLAYER.shot || (GameData.Library.Player && GameData.Library.Player.shot) || 'player_normal';
-            GAME_CONTEXT.spawnBullet(shotId, PLAYER.world.x, PLAYER.world.y - 10);
-        }
-
-        if (INPUT.bomb && GAME_STATS.bombs > 0) {
-            useBomb();
-            INPUT.bomb = false; // Trigger once
-        }
-
-        PLAYER.age++;
+    if (CURRENT_STATE !== STATE.PLAY) return;
+    elapsedTicks++;
+    if (PLAYER.active) updatePlayer();
+    INPUT.bomb = false;
+    if (PLAYER.active) updateMatrix(PLAYER);
+    ENTITIES.forEach(advanceEntity);
+    for (const e of ENTITIES) if (!e.parent && e !== PLAYER) updateMatrix(e);
+    collide();
+    ENTITIES = ENTITIES.filter(keepEntity);
+    for (let i = PARTICLES.length - 1; i >= 0; i--) {
+        const p = PARTICLES[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        if (--p.life <= 0) PARTICLES.splice(i, 1);
     }
-
-    ENTITIES.forEach(e => {
-        e.age++;
-        if (e.vx) e.local.x += e.vx;
-        if (e.vy) e.local.y += e.vy;
-        if (e.ai) e.ai(e, GAME_CONTEXT);
-
-        // Homing logic
-        if (e.homing) {
-            const p = GAME_CONTEXT.getPlayerPosition();
-            const angle = Math.atan2(p.y - e.world.y, p.x - e.world.x);
-            e.vx = e.vx * 0.95 + Math.cos(angle) * 0.5;
-            e.vy = e.vy * 0.95 + Math.sin(angle) * 0.5;
-        }
-    });
-
-    // C. Hierarchy
-    const updateMatrix = (e, pMat) => {
-        const T = Mat3.translation(e.local.x, e.local.y);
-        const R = Mat3.rotation(e.local.angle);
-        const local = Mat3.multiply(T, R);
-        e.world.matrix = Mat3.multiply(pMat, local);
-        const pos = Mat3.transform(e.world.matrix, 0, 0);
-        e.world.x = pos.x; e.world.y = pos.y;
-        e.children.forEach(c => updateMatrix(c, e.world.matrix));
-    };
-    ENTITIES.filter(e => !e.parent).forEach(e => updateMatrix(e, Mat3.identity()));
-
-    // D. Collision (Generic)
-    // Filter entities with collision props
-    const colliders = ENTITIES.filter(e => e.active && e.collision);
-
-    // 1. Terrain Check
-    colliders.forEach(a => {
-        if (!a.active) return;
-        if (a.collision.mask.includes(GameData.Types.LAYER_TERRAIN)) {
-            if (checkCollision(a.world.x, a.world.y)) {
-                // Hit Terrain
-                resolveTerrainCollision(a);
-                if (a.type === GameData.Types.PLAYER) playerHit();
-            }
-        }
-    });
-
-    // 2. Entity vs Entity (pairwise to avoid double-processing)
-    for (let i = 0; i < colliders.length; i++) {
-        const a = colliders[i];
-        if (!a.active) continue;
-
-        for (let j = i + 1; j < colliders.length; j++) {
-            const b = colliders[j];
-            if (!b.active) continue;
-
-            const aTargetsB = a.collision.mask.includes(b.collision.layer);
-            const bTargetsA = b.collision.mask.includes(a.collision.layer);
-
-            if (!aTargetsB && !bTargetsA) continue;
-
-            // Boss grid stays directional (attacker -> boss grid)
-            if (aTargetsB && b.type === GameData.Types.BOSS && b.grid) {
-                if (resolveBossHit(b, a) && isDestroyBehavior(a.collision)) {
-                    a.active = false;
-                    spawnParticle(a.world.x, a.world.y, '#ff0');
-                }
-            } else if (bTargetsA && a.type === GameData.Types.BOSS && a.grid) {
-                if (resolveBossHit(a, b) && isDestroyBehavior(b.collision)) {
-                    b.active = false;
-                    spawnParticle(b.world.x, b.world.y, '#ff0');
-                }
-            } else if (checkOverlap(a, b)) {
-                const shieldPriority =
-                    (aTargetsB && b.collision.behavior && b.collision.behavior.type === GameData.Behaviors.DIRECTIONAL_SHIELD) ||
-                    (bTargetsA && a.collision.behavior && a.collision.behavior.type === GameData.Behaviors.DIRECTIONAL_SHIELD);
-
-                const processAB = () => {
-                    if (a._blockedByShield) {
-                        delete a._blockedByShield;
-                        return;
-                    }
-                    if (aTargetsB) {
-                        resolveCollision(a, b);
-                        if (b.type === GameData.Types.PLAYER) playerHit();
-                        if (b.type === GameData.Types.ITEM && a.type === GameData.Types.PLAYER) collectItem(b);
-                    }
-                };
-
-                const processBA = () => {
-                    if (bTargetsA && a.active && b.active) {
-                        resolveCollision(b, a);
-                        if (a.type === GameData.Types.PLAYER) playerHit();
-                        if (a.type === GameData.Types.ITEM && b.type === GameData.Types.PLAYER) collectItem(a);
-                    }
-                };
-
-                if (shieldPriority) {
-                    processBA();
-                    if (a.active && b.active) processAB();
-                } else {
-                    processAB();
-                    if (a.active && b.active) processBA();
-                }
-            }
-        }
-    }
-
-    // 3. Out of bounds check for bullets
-    colliders.forEach(a => {
-        if ((a.type === GameData.Types.P_BULLET || a.type === GameData.Types.E_BULLET) && (a.world.y < -50 || a.world.y > 850 || a.world.x < -50 || a.world.x > 650)) {
-            a.active = false;
-        }
-    });
-
-    ENTITIES = ENTITIES.filter(e => e.active);
-    updateParticles();
 }
 
-// --- Rendering ---
+function finish(won) {
+    if (CURRENT_STATE !== STATE.PLAY) return;
+    CURRENT_STATE = won ? STATE.CLEAR : STATE.GAMEOVER;
+    resetInput();
+    respawnTicks = 0;
+    effects(won ? 'clear' : 'lost');
+}
 
 function playerHit() {
+    if (!PLAYER.active || PLAYER.grace || CURRENT_STATE !== STATE.PLAY) return false;
     spawnExplosion(PLAYER.world.x, PLAYER.world.y);
     PLAYER.active = false;
     GAME_STATS.lives--;
     GAME_STATS.power = Math.max(0, GAME_STATS.power - 1);
-
-    if (GAME_STATS.lives < 0) {
-        CURRENT_STATE = STATE.GAMEOVER;
-    } else {
-        setTimeout(() => {
-            if (CURRENT_STATE === STATE.PLAY) {
-                spawnPlayer();
-                // Invincibility could be added here
-            }
-        }, 1000);
+    GAME_STATS.chain = GAME_STATS.chainTime = 0;
+    if (GAME_STATS.lives === 0) finish(false);
+    else {
+        effects('hit');
+        showStatus('再出発まで 1 秒');
+        announceTicks = 60;
+        respawnTicks = 60;
     }
+    return true;
 }
 
 function useBomb() {
     GAME_STATS.bombs--;
-    // Clear all enemy bullets
+    pulseTicks = 18;
+    PLAYER.grace = Math.max(PLAYER.grace, 70);
+    effects('pulse');
     ENTITIES.forEach(e => {
+        if (!e.active) return;
         if (e.type === GameData.Types.E_BULLET) {
             e.active = false;
-            spawnParticle(e.world.x, e.world.y, '#aaa', 1);
+            spawnParticle(e.world.x, e.world.y, '#92f8ff', 1);
         }
-        if (e.type === GameData.Types.ENEMY) {
-            e.hp -= 10;
-            if (e.hp <= 0) {
-                e.active = false;
-                spawnExplosion(e.world.x, e.world.y);
-                addScore(e.score || 100);
-            }
-        }
+        if (e.type === GameData.Types.ENEMY) damageTarget(e, 12);
     });
-    // Flash screen
-    const flash = new Entity(GameData.Types.EFFECT, 300, 400);
-    flash.life = 10;
-    flash.render = (ctx) => {
-        ctx.fillStyle = `rgba(255,255,255,${flash.life / 10})`;
-        ctx.fillRect(0, 0, 600, 800);
-    };
-    ENTITIES.push(flash);
 }
 
 function trySpawnItem(x, y) {
-    if (Math.random() < 0.3) {
-        const type = Math.random() < 0.2 ? 'bomb' : 'power';
-        const item = new Entity(GameData.Types.ITEM, x, y);
-        item.itemType = type;
-        item.vy = 2;
-        item.radius = 8;
-        item.color = type === 'bomb' ? '#f00' : '#0f0';
-        item.collision = {
-            layer: GameData.Types.LAYER_ITEM,
-            mask: [GameData.Types.LAYER_PLAYER],
-            shape: 'circle',
-            size: item.radius
-        };
-        ensureCollision(item);
-        ENTITIES.push(item);
-    }
+    const n = GAME_STATS.kills;
+    if (n !== 1 && n % 3 !== 0) return;
+    const item = new Entity(GameData.Types.ITEM, x, y);
+    item.itemType = n % 9 === 0 ? 'bomb' : 'power';
+    item.vy = 2.4;
+    item.radius = 13;
+    item.collision = { layer: 'item', mask: ['player'], shape: 'circle', size: 15 };
+    ENTITIES.push(item);
 }
 
 function collectItem(item) {
+    if (!item.active) return;
+    item.active = false;
     if (item.itemType === 'bomb') {
         GAME_STATS.bombs++;
-        showStatus("BOMB EXTEND!");
-    } else if (item.itemType === 'power') {
-        GAME_STATS.power++;
-        GAME_STATS.score += 1000;
-        showStatus("POWER UP!");
+        showStatus('ボム ＋1');
+    } else {
+        GAME_STATS.power = Math.min(3, GAME_STATS.power + 1);
+        showStatus('強化 Lv.' + GAME_STATS.power + '　＋1,000');
+        addScore(1000);
     }
+    effects('pickup');
 }
 
 function addScore(pts) {
     GAME_STATS.score += pts;
-    if (GAME_STATS.score > GAME_STATS.hiscore) GAME_STATS.hiscore = GAME_STATS.score;
+    GAME_STATS.hiscore = Math.max(GAME_STATS.hiscore, GAME_STATS.score);
 }
 
 function resolveBossHit(boss, bullet) {
@@ -785,7 +708,7 @@ function resolveBossHit(boss, bullet) {
                     boss.active = false;
                     spawnExplosion(boss.world.x, boss.world.y);
                     addScore(boss.score || 50000);
-                    showStatus("BOSS DESTROYED");
+                    finish(true);
                 }
             }
             return true;
@@ -794,220 +717,9 @@ function resolveBossHit(boss, bullet) {
     return false;
 }
 
-function renderBackground() {
-    const config = getTerrainConfig();
-    if (!config.Background) return;
-
-    CTX.fillStyle = config.Background.color;
-    const scale = config.Background.scale;
-    const thresh = config.Background.threshold;
-
-    // Optimization: Render lower resolution for background?
-    // For now, keep 10px grid
-    for (let y = 0; y < 800; y += 10) {
-        const ny = (y - SCROLL_Y) * scale;
-        for (let x = 0; x < 600; x += 10) {
-            const nx = x * scale;
-            if (Noise.get(nx, ny) > thresh) {
-                CTX.fillRect(x, y, 10, 10);
-            }
-        }
+function spawnParticle(x, y, color, count = 1) {
+    for (let i = 0; i < count && PARTICLES.length < 320; i++) {
+        PARTICLES.push({ x, y, vx: (Math.random() - .5) * 6, vy: (Math.random() - .5) * 6, life: 20, color });
     }
 }
-
-function renderTerrain() {
-    const config = getTerrainConfig();
-
-    // Ground
-    if (config.Ground) {
-        CTX.fillStyle = config.Ground.color;
-        const scale = config.Ground.scale;
-        const thresh = config.Ground.threshold;
-
-        for (let y = 0; y < 800; y += 10) {
-            const ny = (y - SCROLL_Y) * scale;
-            for (let x = 0; x < 600; x += 10) {
-                const nx = x * scale;
-                if (Noise.get(nx, ny) > thresh) {
-                    CTX.fillRect(x, y, 10, 10);
-                }
-            }
-        }
-    }
-
-    // Walls
-    if (config.Walls) {
-        for (let w of config.Walls) {
-            CTX.fillStyle = w.color;
-            for (let y = 0; y < 800; y += 10) {
-                const ny = (y - SCROLL_Y) * w.freq;
-                const n = Noise.get(0, ny);
-                const offset = (n * w.amp) + w.offset;
-
-                if (w.side === 'left') {
-                    CTX.fillRect(0, y, offset, 10);
-                } else if (w.side === 'right') {
-                    CTX.fillRect(600 - offset, y, offset, 10);
-                }
-            }
-        }
-    }
-}
-
-function renderGame() {
-    // Entities only now
-    ENTITIES = ENTITIES.filter(e => e.active);
-    ENTITIES.forEach(e => drawEntity(e));
-
-    updateParticles();
-}
-
-function drawEntity(e) {
-    CTX.save();
-
-    if (e.render) {
-        e.render(CTX);
-        CTX.restore();
-        return;
-    }
-
-    const m = e.world.matrix;
-    CTX.transform(m[0], m[3], m[1], m[4], m[2], m[5]);
-
-    if (e.type === GameData.Types.BOSS && e.grid) {
-        const g = e.grid;
-        const hw = (g.cols * g.size) / 2, hh = (g.rows * g.size) / 2;
-        CTX.translate(-hw, -hh);
-        for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++) {
-            const cell = g.cells[r][c];
-            if (cell) {
-                CTX.fillStyle = cell.c;
-                CTX.fillRect(c * g.size, r * g.size, g.size - 1, g.size - 1);
-            }
-        }
-    } else {
-        CTX.fillStyle = e.color || '#fff';
-        if (e.shape === 'player') {
-            CTX.beginPath(); CTX.moveTo(0, -10); CTX.lineTo(8, 8); CTX.lineTo(-8, 8); CTX.fill();
-        } else if (e.shape === 'rect') {
-            CTX.fillRect(-2, -8, 4, 16);
-        } else if (e.type === GameData.Types.ITEM) {
-            CTX.font = '12px monospace';
-            CTX.fillStyle = e.color;
-            CTX.fillText(e.itemType === 'bomb' ? 'B' : 'P', -4, 4);
-            CTX.strokeStyle = e.color;
-            CTX.strokeRect(-6, -6, 12, 12);
-        } else {
-            CTX.beginPath(); CTX.arc(0, 0, e.radius || 5, 0, Math.PI * 2); CTX.fill();
-        }
-    }
-
-    CTX.restore();
-}
-
-function renderUI() {
-    CTX.fillStyle = '#fff';
-    CTX.font = '20px monospace';
-    CTX.textAlign = 'left';
-    CTX.fillText(`SCORE: ${GAME_STATS.score}`, 10, 30);
-    CTX.fillText(`HI:    ${GAME_STATS.hiscore}`, 10, 55);
-
-    CTX.textAlign = 'right';
-    CTX.fillText(`LIVES: ${GAME_STATS.lives}`, 590, 30);
-    CTX.fillText(`BOMBS: ${GAME_STATS.bombs}`, 590, 55);
-
-    if (GameData.CurrentPack) {
-        CTX.textAlign = 'center';
-        CTX.font = '14px monospace';
-        CTX.fillStyle = '#888';
-        CTX.fillText(GameData.CurrentPack.name, 300, 790);
-    }
-}
-
-function renderTitle() {
-    CTX.fillStyle = '#000';
-    CTX.fillRect(0, 0, 600, 800);
-
-    CTX.fillStyle = '#0f0';
-    CTX.font = '40px monospace';
-    CTX.textAlign = 'center';
-    CTX.fillText("STG ENGINE V3", 300, 200);
-
-    CTX.fillStyle = '#fff';
-    CTX.font = '20px monospace';
-    CTX.fillText("Select Game Pack:", 300, 300);
-
-    const packs = Object.keys(GameData.Packs);
-    packs.forEach((p, i) => {
-        CTX.fillText(`${i + 1}. ${p}`, 300, 350 + i * 30);
-        CTX.fillStyle = '#888';
-        CTX.font = '14px monospace';
-        CTX.fillText(GameData.Packs[p].description, 300, 365 + i * 30);
-        CTX.fillStyle = '#fff';
-        CTX.font = '20px monospace';
-    });
-
-    CTX.fillStyle = '#ff0';
-    CTX.fillText("Press Number Key to Start", 300, 600);
-}
-
-function renderGameOver() {
-    CTX.fillStyle = 'rgba(0,0,0,0.7)';
-    CTX.fillRect(0, 0, 600, 800);
-
-    CTX.fillStyle = '#f00';
-    CTX.font = '50px monospace';
-    CTX.textAlign = 'center';
-    CTX.fillText("GAME OVER", 300, 300);
-
-    CTX.fillStyle = '#fff';
-    CTX.font = '30px monospace';
-    CTX.fillText(`Final Score: ${GAME_STATS.score}`, 300, 400);
-
-    CTX.font = '20px monospace';
-    CTX.fillText("Press R to Restart", 300, 500);
-}
-
-function updateParticles() {
-    for (let i = PARTICLES.length - 1; i >= 0; i--) {
-        const p = PARTICLES[i];
-        p.x += p.vx; p.y += p.vy;
-        p.life--;
-        CTX.fillStyle = p.color;
-        CTX.fillRect(p.x, p.y, 2, 2);
-        if (p.life <= 0) PARTICLES.splice(i, 1);
-    }
-}
-function spawnParticle(x, y, c, n = 1) {
-    for (let i = 0; i < n; i++) PARTICLES.push({ x, y, vx: (Math.random() - .5) * 5, vy: (Math.random() - .5) * 5, life: 20, color: c });
-}
-function spawnExplosion(x, y) { spawnParticle(x, y, '#fa0', 30); }
-
-function setupInput() {
-    window.addEventListener('keydown', e => {
-        if (e.key === 'ArrowUp') INPUT.y = -1; if (e.key === 'ArrowDown') INPUT.y = 1;
-        if (e.key === 'ArrowLeft') INPUT.x = -1; if (e.key === 'ArrowRight') INPUT.x = 1;
-        if (e.key === 'z') INPUT.shot = true; if (e.key === 'Shift') INPUT.slow = true;
-        if (e.key === 'x') INPUT.bomb = true;
-
-        if (CURRENT_STATE === STATE.TITLE) {
-            const num = parseInt(e.key);
-            if (!isNaN(num)) {
-                const packs = Object.keys(GameData.Packs);
-                if (num > 0 && num <= packs.length) {
-                    startGame(packs[num - 1]);
-                }
-            }
-        } else if (CURRENT_STATE === STATE.GAMEOVER) {
-            if (e.key === 'r') {
-                CURRENT_STATE = STATE.TITLE;
-            }
-        }
-    });
-    window.addEventListener('keyup', e => {
-        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') INPUT.y = 0;
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') INPUT.x = 0;
-        if (e.key === 'z') INPUT.shot = false; if (e.key === 'Shift') INPUT.slow = false;
-        if (e.key === 'x') INPUT.bomb = false;
-    });
-}
+function spawnExplosion(x, y) { spawnParticle(x, y, '#ffb657', 30); }

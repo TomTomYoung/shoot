@@ -22,7 +22,7 @@
         },
         ai: (me, ctx) => {
             me.local.y += 2;
-            me.local.x += Math.sin(me.age * 0.05) * 3;
+            me.local.x += Math.cos(me.age * 0.05) * 2;
             if (me.age % 40 === 0) {
                 for (let i = 0; i < 3; i++) {
                     const angle = me.age * 0.1 + (i * (Math.PI * 2 / 3));
@@ -73,14 +73,14 @@
         },
         ai: (me, ctx) => {
             me.local.y += 1.5;
-            if (me.age % 60 === 0) me.local.x += (Math.random() - 0.5) * 100;
+            me.local.x += Math.sin(me.age / 38) * (me.scout ? .14 : .6);
 
             if (me.age % 120 === 0) {
                 const p = ctx.getPlayerPosition();
-                const angle = Math.atan2(p.y - me.world.y, p.x - me.world.x);
+                const angle = me.scout ? Math.PI / 2 : Math.atan2(p.y - me.world.y, p.x - me.world.x);
                 ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y, {
                     vx: Math.cos(angle) * 3, vy: Math.sin(angle) * 3,
-                    radius: 5, color: '#ff0', homing: true,
+                    radius: 5, color: '#ff0', homing: !me.scout,
                     collision: enemyBulletCollision('circle', 5)
                 });
             }
@@ -98,7 +98,7 @@
         },
         ai: (me, ctx) => {
             me.local.y += 2;
-            if (me.age % 5 === 0) {
+            if (me.age % 13 === 0) {
                 ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y + 20, {
                     vx: (Math.random() - 0.5) * 2, vy: 3,
                     radius: 3, color: '#f80',
@@ -141,19 +141,17 @@
         },
         ai: (me, ctx) => {
             me.local.y += 0.5;
-            if (me.age % 120 === 0) {
+            const phase = me.age % 120;
+            if (phase === 0) {
                 const p = ctx.getPlayerPosition();
-                const angle = Math.atan2(p.y - me.world.y, p.x - me.world.x);
-                for (let i = 0; i < 5; i++) {
-                    setTimeout(() => {
-                        if (!me.active) return;
-                        ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y, {
-                            vx: Math.cos(angle) * 6, vy: Math.sin(angle) * 6,
-                            radius: 3, color: '#f00',
-                            collision: enemyBulletCollision('circle', 3)
-                        });
-                    }, i * 100);
-                }
+                me.burstAngle = Math.atan2(p.y - me.world.y, p.x - me.world.x);
+            }
+            if (me.age >= 120 && phase < 30 && phase % 6 === 0) {
+                ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y, {
+                    vx: Math.cos(me.burstAngle) * 6, vy: Math.sin(me.burstAngle) * 6,
+                    radius: 3, color: '#f00',
+                    collision: enemyBulletCollision('circle', 3)
+                });
             }
         }
     });

@@ -1,108 +1,54 @@
-/**
- * Boss Library
- */
-(function () {
-    const bossBulletCollision = (shape, size, behavior = { type: GameData.Behaviors.DESTROY }) => ({
-        layer: GameData.Types.LAYER_E_BULLET,
-        mask: [GameData.Types.LAYER_PLAYER, GameData.Types.LAYER_TERRAIN],
-        shape: shape || 'circle',
-        size: Array.isArray(size) ? [...size] : size,
-        behavior
-    });
-
-    // Bullet Hell Boss
-    GameData.registerBoss('scarlet_devil', {
-        name: "Scarlet Devil",
-        hp: 2000, radius: 40, color: '#f00', score: 50000,
-        collision: {
-            layer: GameData.Types.LAYER_BOSS,
-            mask: [GameData.Types.LAYER_P_BULLET, GameData.Types.LAYER_PLAYER],
-            shape: 'circle',
-            size: 40
-        },
-        ai: (me, ctx) => {
-            me.local.y = 150 + Math.sin(me.age * 0.01) * 20;
-            me.local.x = 300 + Math.cos(me.age * 0.02) * 150;
-
-            if (me.age % 20 === 0) {
-                for (let i = 0; i < 20; i++) {
-                    const a = (me.age * 0.05) + (i * (Math.PI * 2 / 20));
-                    ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y, {
-                        vx: Math.cos(a) * 2, vy: Math.sin(a) * 2,
-                        radius: 3, color: '#f00',
-                        collision: bossBulletCollision('circle', 3)
-                    });
+// Each encounter has an entrance, a repeating pattern and a faster second phase.
+(() => {
+    function register(id, hp, radius, score, range, period, pattern) {
+        GameData.registerBoss(id, {
+            hp, radius, score,
+            collision: {
+                layer: GameData.Types.LAYER_BOSS,
+                mask: [GameData.Types.LAYER_PLAYER, GameData.Types.LAYER_P_BULLET],
+                shape: 'circle', size: radius
+            },
+            ai(boss, ctx) {
+                const t = boss.age - 78;
+                if (t <= 0) {
+                    boss.local.y = 154 - 224 * (t / 78) ** 2;
+                    return;
                 }
-            }
-            if (me.age % 5 === 0) {
-                const a = Math.random() * Math.PI * 2;
-                ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y, {
-                    vx: Math.cos(a) * 4, vy: Math.sin(a) * 4,
-                    radius: 2, color: '#fff',
-                    collision: bossBulletCollision('circle', 2)
-                });
-            }
-        }
-    });
-
-    // Fantasy Boss
-    GameData.registerBoss('ancient_dragon', {
-        name: "Ancient Dragon",
-        hp: 3000, radius: 60, color: '#d00', score: 100000,
-        collision: {
-            layer: GameData.Types.LAYER_BOSS,
-            mask: [GameData.Types.LAYER_P_BULLET, GameData.Types.LAYER_PLAYER],
-            shape: 'circle',
-            size: 60
-        },
-        ai: (me, ctx) => {
-            me.local.y = 100 + Math.sin(me.age * 0.005) * 50;
-
-            if (me.age % 60 === 0) {
+                const x = boss.local.x = 300 + range * Math.sin(t / period);
+                const y = boss.local.y = 154 + 24 * Math.sin(t / 58);
                 const p = ctx.getPlayerPosition();
-                const angle = Math.atan2(p.y - me.world.y, p.x - me.world.x);
-                ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y, {
-                    vx: Math.cos(angle) * 5, vy: Math.sin(angle) * 5,
-                    radius: 15, color: '#f40',
-                    collision: bossBulletCollision('circle', 15)
-                });
-            }
-
-            if (me.age % 300 === 0) {
-                ctx.spawnEnemy('mage', me.world.x - 100, me.world.y);
-                ctx.spawnEnemy('mage', me.world.x + 100, me.world.y);
-            }
-        }
-    });
-
-    // Sci-Fi Boss
-    GameData.registerBoss('mothership', {
-        name: "Mothership",
-        hp: 5000, radius: 80, color: '#44f', score: 200000,
-        collision: {
-            layer: GameData.Types.LAYER_BOSS,
-            mask: [GameData.Types.LAYER_P_BULLET, GameData.Types.LAYER_PLAYER],
-            shape: 'circle',
-            size: 80
-        },
-        ai: (me, ctx) => {
-            me.local.y = 100;
-            me.local.x = 300 + Math.sin(me.age * 0.01) * 200;
-
-            if (me.age % 180 === 0) {
-                for (let i = 0; i < 20; i++) {
-                    ctx.spawn(GameData.Types.E_BULLET, me.world.x, me.world.y + i * 20, {
-                        vx: 0, vy: 10,
-                        radius: 10, color: '#0ff',
-                        collision: bossBulletCollision('circle', 10)
-                    });
+                const aim = Math.atan2(p.y - y, p.x - x);
+                function fan(count, center, step, speed, id = 'red_orb') {
+                    for (let i = 0; i < count; i++) {
+                        const a = center + (i - (count - 1) / 2) * step;
+                        ctx.spawnBullet(id, x, y, { vx: Math.cos(a) * speed, vy: Math.sin(a) * speed });
+                    }
                 }
+                pattern(boss, t, boss.hp <= hp / 2, fan, aim, ctx);
             }
+        });
+    }
 
-            if (me.age % 200 === 0) {
-                ctx.spawnEnemy('fighter', me.world.x - 50, me.world.y);
-                ctx.spawnEnemy('fighter', me.world.x + 50, me.world.y);
+    register('ancient_dragon', 420, 52, 100000, 128, 105, (boss, t, fast, fan, aim) => {
+        if (t % 76 === 1) fan(fast ? 9 : 5, aim, .18, fast ? 3.8 : 3.2);
+        if (t % 152 === 38) fan(8, Math.PI / 2, .28, 2.4, 'blue_orb');
+    });
+    register('mothership', 520, 62, 200000, 162, 89, (boss, t, fast, fan, aim, ctx) => {
+        const phase = t % 168;
+        if (phase === 1) boss.warningX = ctx.getPlayerPosition().x;
+        if (phase >= 48 && phase < 84 && phase % 4 === 0) {
+            for (const dx of [-24, -12, 0, 12, 24]) {
+                ctx.spawnBullet('red_orb', boss.warningX + dx, 0, { vx: 0, vy: 8 });
             }
         }
+        if (phase === 84) boss.warningX = null;
+        if (t % 54 === 0) fan(fast ? 7 : 3, aim, .22, 4.5, 'blue_orb');
+    });
+    register('scarlet_devil', 600, 48, 50000, 118, 103, (boss, t, fast, fan, aim) => {
+        if (t % 15 === 1) {
+            const n = fast ? 14 : 10;
+            fan(n, t / 90, 2 * Math.PI / n, fast ? 3.2 : 2.75);
+        }
+        if (t % 95 === 20) fan(5, aim, .13, 4.25, 'blue_orb');
     });
 })();
