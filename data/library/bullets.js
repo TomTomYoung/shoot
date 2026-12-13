@@ -201,7 +201,7 @@
             size: 6,
             behavior: {
                 type: GameData.Behaviors.REFLECT,
-                axis: 'auto',
+                axis: 'vertical',
                 maxBounces: 3,
                 dampen: 0.92
             }
